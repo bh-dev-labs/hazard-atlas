@@ -6,6 +6,7 @@ import { type Event } from "./model";
 import {
   HAZARD_CATEGORIES,
   activeAt,
+  endEpoch,
   markersAt,
   type AlertLevel,
   type HazardCategory,
@@ -95,13 +96,28 @@ export function HazardExplorer(p: { active: boolean }) {
       })
       .catch((e) => mounted.current && setMessage(String(e)));
   }, [p.active]);
+  // "partial" means the events arrived without their GDACS severity, which
+  // the server keeps fetching in the background. Ask again every 20 seconds,
+  // six times at most, so the assessments appear without a manual reload.
+  const retries = useRef(0);
+  useEffect(() => {
+    if (snapshot?.state !== "partial" || retries.current >= 6) return;
+    const timer = setTimeout(() => {
+      retries.current++;
+      fetch("/api/hazards?days=30")
+        .then((r) => r.json())
+        .then((d) => {
+          if (mounted.current) setSnapshot(d);
+        })
+        .catch(() => {});
+    }, 20000);
+    return () => clearTimeout(timer);
+  }, [snapshot]);
   const records = snapshot?.records || emptyRecords;
   const bounds = useMemo(() => {
     if (!records.length) return { lo: 0, hi: 0 };
     const [lo] = extent(records.map((r) => Date.parse(r.startDate)));
-    const [, hi] = extent(
-      records.map((r) => Date.parse(r.endDate + "T23:59:59.999Z")),
-    );
+    const [, hi] = extent(records.map(endEpoch));
     return { lo, hi };
   }, [records]);
   useEffect(() => {
@@ -190,6 +206,11 @@ export function HazardExplorer(p: { active: boolean }) {
         <p class="muted" role="status">
           Showing the last successful update ({snapshot.fetched}); the most
           recent retrieval failed.
+        </p>
+      )}
+      {snapshot?.state === "partial" && snapshot.error && (
+        <p class="muted" role="status">
+          {snapshot.error}
         </p>
       )}
       <fieldset>

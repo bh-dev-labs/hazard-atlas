@@ -215,8 +215,8 @@ func (s *Service) Retrieve(ctx context.Context, provider string, q Query) (resul
 		gate = &s.cwfis
 		ttl = 3 * time.Hour
 	} else if provider == "cwfis-active" {
-		query = "CWFIS current agency-reported active wildland fires"
-		u = "https://geoserver.cwfif.nrcan.gc.ca/geoserver/ows?service=WFS&version=2.0.0&request=GetFeature&typeNames=public:cwfif_national_activefires&outputFormat=application%2Fjson&count=50000"
+		query = "CWFIS agency-reported active wildland fires; records current at retrieval"
+		u = cwfisActiveFiresURL(time.Now())
 		gate = &s.cwfisActive
 		ttl = 15 * time.Minute
 	} else {
@@ -246,7 +246,9 @@ func (s *Service) Retrieve(ctx context.Context, provider string, q Query) (resul
 		d.Product = "EONET v3"
 	}
 	if provider == "cwfis" {
-		d.Coverage = &Query{West: -141, South: 41, East: -52, North: 83, Start: q.Start, Days: 1}
+		box := CanadaBox
+		box.Start, box.Days = q.Start, 1
+		d.Coverage = &box
 	}
 	previous, cacheErr := s.latest(provider, query)
 	if time.Now().Before(gate.next) {
@@ -299,11 +301,7 @@ func (s *Service) Retrieve(ctx context.Context, provider string, q Query) (resul
 				if acq.IsZero() {
 					acq, _ = time.Parse(time.RFC3339, v.Acquisition)
 				}
-				insideLon := v.Longitude >= q.West && v.Longitude <= q.East
-				if q.West > q.East {
-					insideLon = v.Longitude >= q.West || v.Longitude <= q.East
-				}
-				if !insideLon || v.Latitude < q.South || v.Latitude > q.North || acq.Before(start) || !acq.Before(end) {
+				if !q.Contains(v.Longitude, v.Latitude) || acq.Before(start) || !acq.Before(end) {
 					err = fmt.Errorf("provider returned observations outside requested coverage")
 					break
 				}
@@ -328,7 +326,13 @@ func (s *Service) Retrieve(ctx context.Context, provider string, q Query) (resul
 	} else if provider == "cwfis" {
 		raw, err = s.fetch(ctx, "https://cwfis.cfs.nrcan.gc.ca/downloads/hotspots/"+strings.ReplaceAll(q.Start, "-", "")+".csv")
 		if err == nil {
-			d.Detections, err = ParseCWFISHotspots(raw)
+			var all []Detection
+			all, err = ParseCWFISHotspots(raw)
+			for _, v := range all {
+				if CanadaBox.Contains(v.Longitude, v.Latitude) {
+					d.Detections = append(d.Detections, v)
+				}
+			}
 		}
 		d.Sources = []Source{{"Natural Resources Canada CWFIS", "https://cwfis.cfs.nrcan.gc.ca/downloads/hotspots/"}}
 	} else {
@@ -338,9 +342,9 @@ func (s *Service) Retrieve(ctx context.Context, provider string, q Query) (resul
 		}
 		d.Sources = []Source{{"Natural Resources Canada CWFIS Active Wildland Fires", u}}
 	}
-	// A capped EONET page is still useful after every returned incident has
-	// passed validation. Preserve those records and their incomplete status.
-	if err == errEONETCap {
+	// A capped page is still useful after every returned incident has passed
+	// validation. Preserve those records and their incomplete status.
+	if err == errEONETCap || err == errCWFISActivePage {
 		d.Fetched = time.Now().UTC().Format(time.RFC3339Nano)
 		d.State = "partial"
 		d.Complete = false
@@ -412,7 +416,9 @@ func (s *Service) buildDemo(provider string) (Snapshot, error) {
 	} else if provider == "cwfis" {
 		raw, _ = fixtures.ReadFile("testdata/cwfis-canada.csv")
 		d.Query = "Frozen CWFIS Fire M3 Canada hotspots; 2026-09-05 UTC; Canada spatial subset"
-		d.Coverage = &Query{West: -141, South: 41, East: -52, North: 83, Start: "2026-09-05", Days: 1}
+		box := CanadaBox
+		box.Start, box.Days = "2026-09-05", 1
+		d.Coverage = &box
 		d.Detections, e = ParseCWFISHotspots(raw)
 		d.Product = "CWFIS Fire M3"
 		d.Sources = []Source{{"Natural Resources Canada CWFIS", "https://cwfis.cfs.nrcan.gc.ca/downloads/hotspots/20260905.csv"}}
