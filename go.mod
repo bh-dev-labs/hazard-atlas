@@ -1,6 +1,6 @@
 module earthquake-observatory
 
-go 1.27.3
+go 1.27.4
 
 require modernc.org/sqlite v1.61.0
 
