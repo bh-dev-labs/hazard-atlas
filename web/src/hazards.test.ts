@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { activeAt, markersAt, type HazardRecord } from "./hazards";
+import { activeAt, endEpoch, markersAt, type HazardRecord } from "./hazards";
 
 const track: HazardRecord = {
   id: "eonet:cyclone",
@@ -96,4 +96,12 @@ test("markersAt keeps a Polygon hazard's own extent instead of dropping it", () 
 test("markersAt drops hazards outside their active window", () => {
   assert.equal(markersAt([flood], Date.parse("2026-08-01")).length, 0);
   assert.equal(markersAt([track, flood], Date.parse("2026-09-02")).length, 2);
+});
+test("a closed record ending at a full timestamp stays active until that instant", () => {
+  // Cyclone tracks end at six-hourly instants, not at whole days.
+  const storm = { ...flood, endDate: "2026-09-05T18:00:00Z" };
+  assert.equal(endEpoch(storm), Date.parse("2026-09-05T18:00:00Z"));
+  assert.equal(activeAt(storm, Date.parse("2026-09-05T12:00:00Z")), true);
+  assert.equal(activeAt(storm, Date.parse("2026-09-05T19:00:00Z")), false);
+  assert.equal(endEpoch(flood), Date.parse("2026-09-05T23:59:59.999Z"));
 });

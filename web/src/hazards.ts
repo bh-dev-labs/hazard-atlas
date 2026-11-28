@@ -75,7 +75,18 @@ export function activeAt(record: HazardRecord, cursor: number): boolean {
   const start = Date.parse(record.startDate);
   if (cursor < start) return false;
   if (!record.closed) return true;
-  return cursor <= Date.parse(record.endDate + "T23:59:59.999Z");
+  return cursor <= endEpoch(record);
+}
+// The last instant a record's end date covers. The server shortens a midnight
+// timestamp to a bare date ("2026-09-05"), which stands for that whole UTC
+// day; any other end date is already a full instant ("2026-09-05T18:00:00Z")
+// and appending a time of day to it would give an unparseable string.
+export function endEpoch(record: HazardRecord): number {
+  return Date.parse(
+    record.endDate.length === 10
+      ? record.endDate + "T23:59:59.999Z"
+      : record.endDate,
+  );
 }
 // One marker per hazard, positioned at the geometry entry active at the
 // scrub cursor (Point or Polygon — a flood or drought extent is as valid a

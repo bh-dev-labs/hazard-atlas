@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,7 +21,39 @@ import (
 const Product = "VIIRS_NOAA20_NRT"
 const MaxRecords = 50000
 
-var errEONETCap = errors.New("EONET response reached the 1000-record cap; showing available incidents, retrieval incomplete")
+// Both errors accompany records that passed validation: the provider returned
+// fewer than it holds, so the snapshot is kept and marked incomplete.
+var (
+	errEONETCap        = errors.New("EONET response reached the 1000-record cap; showing available incidents, retrieval incomplete")
+	errCWFISActivePage = errors.New("CWFIS returned one page of a larger active-fire result; showing available fires, retrieval incomplete")
+)
+
+// CanadaBox is the coverage stated for CWFIS hotspot snapshots. The daily
+// Fire M3 file spans North America, so rows outside it are dropped.
+var CanadaBox = Query{West: -141, South: 41, East: -52, North: 83}
+
+// Contains reports whether a point lies inside the query's bounds, including
+// bounds that cross the antimeridian.
+func (q Query) Contains(lon, lat float64) bool {
+	if lat < q.South || lat > q.North {
+		return false
+	}
+	if q.West > q.East {
+		return lon >= q.West || lon <= q.East
+	}
+	return lon >= q.West && lon <= q.East
+}
+
+// cwfisActiveFiresURL selects only the record current at `at` for each fire.
+// The layer is a versioned history: every status update is a separate row
+// bounded by record_start and record_end, about 190,000 rows by late 2026,
+// and GeoServer returns at most 10,000 of them in no useful order whatever
+// count is requested. Unfiltered, the page was mostly superseded rows for
+// fires that ended months earlier.
+func cwfisActiveFiresURL(at time.Time) string {
+	return "https://geoserver.cwfif.nrcan.gc.ca/geoserver/ows?service=WFS&version=2.0.0&request=GetFeature&typeNames=public:cwfif_national_activefires&outputFormat=application%2Fjson&count=10000&CQL_FILTER=" +
+		strings.ReplaceAll(url.QueryEscape("record_end > "+at.UTC().Format("2006-01-02T15:04:05Z")), "+", "%20")
+}
 
 type Geometry struct {
 	Type        string          `json:"type"`
@@ -249,12 +282,17 @@ func ParseCWFISActiveFires(raw []byte) ([]Incident, error) {
 			ReportDate       string   `json:"situation_report_date"`
 		} `json:"properties"`
 	}
+	// numberMatched is a count, or the string "unknown" when GeoServer skips
+	// counting, hence the untyped field.
 	var v struct {
-		Features []feature `json:"features"`
+		Features      []feature `json:"features"`
+		NumberMatched any       `json:"numberMatched"`
 	}
 	if err := json.Unmarshal(raw, &v); err != nil || v.Features == nil {
 		return nil, fmt.Errorf("invalid CWFIS active-fire envelope")
 	}
+	matched, counted := v.NumberMatched.(float64)
+	truncated := counted && int(matched) > len(v.Features)
 	if len(v.Features) > MaxRecords {
 		return nil, fmt.Errorf("CWFIS active-fire record cap reached; incomplete")
 	}
@@ -300,6 +338,9 @@ func ParseCWFISActiveFires(raw []byte) ([]Incident, error) {
 			seen[key] = len(out)
 			out = append(out, incident)
 		}
+	}
+	if truncated {
+		return out, errCWFISActivePage
 	}
 	return out, nil
 }

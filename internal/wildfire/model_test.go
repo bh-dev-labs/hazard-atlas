@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFixtures(t *testing.T) {
@@ -238,5 +240,63 @@ func TestSavedPayloadMatchesSnapshotEncoding(t *testing.T) {
 		if e != nil || again.ID != d.ID {
 			t.Fatal(provider, "cached demo differs", e)
 		}
+	}
+}
+
+// The active-fire layer keeps every past status row, so the request must
+// select the rows current at retrieval, and a response that is one page of a
+// larger result must not be presented as the whole picture.
+func TestCWFISActiveFiresCurrentRecordsAndPaging(t *testing.T) {
+	u, err := url.Parse(cwfisActiveFiresURL(time.Date(2026, 11, 28, 20, 17, 5, 0, time.UTC)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := u.Query().Get("CQL_FILTER"); got != "record_end > 2026-11-28T20:17:05Z" {
+		t.Fatalf("filter: %q", got)
+	}
+	if strings.Contains(u.RawQuery, "+") {
+		t.Fatalf("spaces must be percent-encoded: %s", u.RawQuery)
+	}
+	fire := `{"id":"f","properties":{"national_fire_id":"2026_NB_1","agency_code":"NB","latitude":46.68,"longitude":-65.694,"status_date":"2026-11-27T21:10:00Z"}}`
+	for _, envelope := range []string{`"numberMatched":1,`, `"numberMatched":"unknown",`, ``} {
+		incidents, err := ParseCWFISActiveFires([]byte(`{` + envelope + `"features":[` + fire + `]}`))
+		if err != nil || len(incidents) != 1 {
+			t.Fatalf("complete page %q: %d %v", envelope, len(incidents), err)
+		}
+	}
+	paged := []byte(`{"numberMatched":190474,"features":[` + fire + `]}`)
+	incidents, err := ParseCWFISActiveFires(paged)
+	if err != errCWFISActivePage || len(incidents) != 1 {
+		t.Fatalf("paged response: %d %v", len(incidents), err)
+	}
+	s := testService(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(paged) }))
+	defer server.Close()
+	s.client = &http.Client{Transport: rewriteTransport{base: server.URL}}
+	d, err := s.Retrieve(context.Background(), "cwfis-active", Query{})
+	if err != nil || d.State != "partial" || d.Complete || len(d.Incidents) != 1 || d.Error == "" {
+		t.Fatalf("paged snapshot presented as complete: state=%s complete=%v count=%d err=%v", d.State, d.Complete, len(d.Incidents), err)
+	}
+}
+
+// The daily hotspot file covers North America; the snapshot states Canadian
+// coverage, so it must contain only detections inside that box.
+func TestCWFISHotspotsKeepStatedCoverage(t *testing.T) {
+	s := testService(t)
+	csv := "lat,lon,rep_date,source,sensor,fwi,fuel,ros,sfc,tfc,bfc,hfi,estarea\n" +
+		"56.1946,-118.519,2026-09-05 03:14:00,NASA_z,MODIS,0,farm,0,0,0,0,0,0.19\n" +
+		"25.0439,-80.5,2026-09-05 03:14:00,NASA_w,VIIRS-I,0,farm,0,0,0,0,0,0.19\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(csv)) }))
+	defer server.Close()
+	s.client = &http.Client{Transport: rewriteTransport{base: server.URL}}
+	d, err := s.Retrieve(context.Background(), "cwfis", Query{Start: "2026-09-05"})
+	if err != nil || d.State != "ready" || len(d.Detections) != 1 || d.Detections[0].Latitude != 56.1946 {
+		t.Fatalf("coverage: state=%s count=%d error=%q err=%v", d.State, len(d.Detections), d.Error, err)
+	}
+	if d.Coverage == nil || !d.Coverage.Contains(d.Detections[0].Longitude, d.Detections[0].Latitude) || d.Coverage.Contains(-80.5, 25.0439) {
+		t.Fatalf("coverage box: %+v", d.Coverage)
+	}
+	if !(Query{West: 170, East: -170, South: -10, North: 10}).Contains(179, 0) || (Query{West: 170, East: -170, South: -10, North: 10}).Contains(0, 0) {
+		t.Fatal("antimeridian bounds")
 	}
 }

@@ -39,9 +39,16 @@ type lane struct {
 type Service struct {
 	db     *sql.DB
 	client *http.Client
-	gate   lane
-	demoMu sync.Mutex
-	demo   *Snapshot
+	// overlay is the GDACS client: the same redirect policy as client, but a
+	// timeout long enough for the background fetch (see gdacsDeadline).
+	overlay *http.Client
+	gate    lane
+	demoMu  sync.Mutex
+	demo    *Snapshot
+	// wait overrides gdacsWait when positive; tests shorten it.
+	wait time.Duration
+	// background counts overlay goroutines so tests can wait for them.
+	background sync.WaitGroup
 }
 
 func New(db *sql.DB) (*Service, error) {
@@ -49,7 +56,12 @@ func New(db *sql.DB) (*Service, error) {
  CREATE INDEX IF NOT EXISTS hazard_query ON hazard_snapshots(query,fetched);
  CREATE TABLE IF NOT EXISTS hazard_retrievals(snapshot TEXT NOT NULL,retrieved TEXT NOT NULL,PRIMARY KEY(snapshot,retrieved));
  INSERT OR IGNORE INTO schema_version VALUES(3);`)
-	return &Service{db: db, client: &http.Client{Timeout: 25 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return fmt.Errorf("redirect denied") }}}, e
+	noRedirect := func(_ *http.Request, _ []*http.Request) error { return fmt.Errorf("redirect denied") }
+	return &Service{
+		db:      db,
+		client:  &http.Client{Timeout: 25 * time.Second, CheckRedirect: noRedirect},
+		overlay: &http.Client{Timeout: gdacsDeadline, CheckRedirect: noRedirect},
+	}, e
 }
 func (s *Service) save(d Snapshot, raw []byte) (Snapshot, error) {
 	d.ID = hashPrefixed(d.Query+"\n", raw)
@@ -84,13 +96,13 @@ func (s *Service) latest(query string) (Snapshot, error) {
 	}
 	return d, e
 }
-func (s *Service) fetch(ctx context.Context, u string) ([]byte, error) {
+func (s *Service) fetch(ctx context.Context, client *http.Client, u string) ([]byte, error) {
 	req, e := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if e != nil {
 		return nil, fmt.Errorf("invalid provider request")
 	}
 	req.Header.Set("User-Agent", "HazardAtlas/0.3 local educational explorer")
-	r, e := s.client.Do(req)
+	r, e := client.Do(req)
 	if e != nil {
 		return nil, fmt.Errorf("provider connection failed or timed out")
 	}
@@ -110,9 +122,30 @@ func (s *Service) fetch(ctx context.Context, u string) ([]byte, error) {
 
 const ttl = 15 * time.Minute
 
-// gdacsTimeout bounds the severity overlay independently of the 25s client
-// timeout: past this the events are worth more than the wait.
-const gdacsTimeout = 15 * time.Second
+// GDACS is a severity overlay, not the event source, and its response time
+// is erratic: 3.5 s, 40 s and over 120 s were all measured for the same
+// request within minutes on 2026-11-28. A request therefore waits only
+// gdacsWait for it. If the overlay has not arrived, the events are returned
+// as "partial" and the fetch carries on in the background for up to
+// gdacsDeadline; when it lands, the joined snapshot replaces the partial one
+// and the next request receives it.
+const (
+	gdacsWait     = 8 * time.Second
+	gdacsDeadline = 2 * time.Minute
+)
+
+// overlayRetry is how long a snapshot saved without its GDACS overlay counts
+// as fresh. Holding it for the full ttl would leave every hazard unassessed
+// for fifteen minutes after one slow response.
+const overlayRetry = 2 * time.Minute
+
+const overlayPending = "GDACS severity is still loading; hazards show as unassessed until it arrives."
+
+type overlayResult struct {
+	raw    []byte
+	events []GDACSEvent
+	err    error
+}
 
 // Retrieve fetches EONET's non-wildfire, non-earthquake categories and joins
 // GDACS severity, behind the same rate-limited, TTL-cached "lane" gate
@@ -122,7 +155,7 @@ func (s *Service) Retrieve(ctx context.Context, days int) (result Snapshot, resu
 	if days <= 0 {
 		days = 30
 	}
-	query := "hazards; all categories except wildfires and earthquakes; trailing " + strconv.Itoa(days) + " UTC days"
+	query := "hazards; all categories except wildfires and earthquakes; open and closed; trailing " + strconv.Itoa(days) + " UTC days"
 	s.gate.mu.Lock()
 	defer s.gate.mu.Unlock()
 	defer func() {
@@ -144,7 +177,11 @@ func (s *Service) Retrieve(ctx context.Context, days int) (result Snapshot, resu
 	}
 	if cacheErr == nil {
 		t, _ := time.Parse(time.RFC3339Nano, previous.Fetched)
-		if time.Since(t) < ttl {
+		fresh := ttl
+		if previous.State == "partial" {
+			fresh = overlayRetry
+		}
+		if time.Since(t) < fresh {
 			return previous, nil
 		}
 	}
@@ -153,23 +190,23 @@ func (s *Service) Retrieve(ctx context.Context, days int) (result Snapshot, resu
 	to := time.Now().UTC().Format("2006-01-02")
 	from := time.Now().UTC().AddDate(0, 0, -days).Format("2006-01-02")
 	gdacsURL := gdacsSearchURL(from, to)
-	// GDACS is an overlay, not the event source, and it is routinely slow
-	// (7-25s observed, sometimes exceeding the client timeout outright).
-	// Start it alongside EONET under its own shorter deadline so a slow
-	// overlay adds no latency of its own and can never hold the events
-	// hostage; a miss just leaves every record unassessed.
-	gdacsCtx, cancelGDACS := context.WithTimeout(ctx, gdacsTimeout)
-	defer cancelGDACS()
-	type fetched struct {
-		raw []byte
-		err error
-	}
-	gdacsDone := make(chan fetched, 1)
+	// The overlay starts alongside EONET so it adds no latency of its own. Its
+	// context is detached from the request: a reader who navigates away must
+	// not cancel a fetch whose result the next request will want.
+	gdacsCtx, cancelGDACS := context.WithTimeout(context.WithoutCancel(ctx), gdacsDeadline)
+	gdacsDone := make(chan overlayResult, 1)
+	s.background.Add(1)
 	go func() {
-		raw, err := s.fetch(gdacsCtx, gdacsURL)
-		gdacsDone <- fetched{raw, err}
+		defer s.background.Done()
+		defer cancelGDACS()
+		raw, err := s.fetch(gdacsCtx, s.overlay, gdacsURL)
+		var events []GDACSEvent
+		if err == nil {
+			events, err = ParseGDACS(raw)
+		}
+		gdacsDone <- overlayResult{raw, events, err}
 	}()
-	eonetRaw, err := s.fetch(ctx, eonetURL)
+	eonetRaw, err := s.fetch(ctx, s.client, eonetURL)
 	var records []Record
 	if err == nil {
 		records, err = ParseEONET(eonetRaw)
@@ -180,6 +217,7 @@ func (s *Service) Retrieve(ctx context.Context, days int) (result Snapshot, resu
 		}
 	}
 	if err != nil {
+		cancelGDACS()
 		if cacheErr == nil {
 			d = previous
 			d.State = "stale"
@@ -189,37 +227,88 @@ func (s *Service) Retrieve(ctx context.Context, days int) (result Snapshot, resu
 		d.Error = err.Error()
 		return d, nil
 	}
-	gdacsResult := <-gdacsDone
-	gdacsRaw, gErr := gdacsResult.raw, gdacsResult.err
-	var gdacs []GDACSEvent
-	if gErr == nil {
-		gdacs, gErr = ParseGDACS(gdacsRaw)
-	}
-	if gErr != nil {
-		// GDACS is a severity overlay, not the primary event source: keep the
-		// EONET records with alertLevel "unknown" rather than failing the
-		// whole snapshot when only the overlay is unavailable.
-		records = Join(records, nil)
-		d.State = "partial"
-		d.Error = "GDACS severity overlay unavailable (" + gErr.Error() + "); every hazard shows as unassessed rather than a guessed severity."
-	} else {
-		records = Join(records, gdacs)
-		if d.State == "" {
-			d.State = "ready"
-		} // else: keep the "partial" state and error already set by an EONET record cap
-	}
-	d.Records = records
 	d.Sources = []wildfire.Source{{ID: "NASA EONET", URL: eonetURL}, {ID: "GDACS", URL: gdacsURL}}
-	d.Fetched = time.Now().UTC().Format(time.RFC3339Nano)
 	d.Complete = true
-	if len(d.Records) == 0 {
+	if len(records) == 0 {
+		// Nothing to assess, so the overlay is not worth waiting for.
+		cancelGDACS()
 		d.State = "empty"
+		d.Fetched = time.Now().UTC().Format(time.RFC3339Nano)
+		return s.save(d, joinedRaw(eonetRaw, nil))
 	}
+	wait := s.wait
+	if wait <= 0 {
+		wait = gdacsWait
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case g := <-gdacsDone:
+		if g.err != nil {
+			// Keep the EONET records with alertLevel "unknown" rather than
+			// failing the whole snapshot when only the overlay is unavailable.
+			s.gate.next = time.Now().Add(overlayRetry)
+			d.State = "partial"
+			d.Error = "GDACS severity overlay unavailable (" + g.err.Error() + "); every hazard shows as unassessed rather than a guessed severity."
+			d.Records = Join(records, nil)
+		} else {
+			if d.State == "" {
+				d.State = "ready"
+			} // else: keep the "partial" state and error already set by an EONET record cap
+			d.Records = Join(records, g.events)
+		}
+		d.Fetched = time.Now().UTC().Format(time.RFC3339Nano)
+		return s.save(d, joinedRaw(eonetRaw, g.raw))
+	case <-timer.C:
+	}
+	// Still loading: answer with the events now and finish the join later. No
+	// new provider request is made until the background fetch has had its
+	// full deadline.
+	joined := d
+	s.gate.next = time.Now().Add(gdacsDeadline + overlayRetry)
+	s.background.Add(1)
+	go s.finishOverlay(joined, records, eonetRaw, gdacsDone)
+	d.State = "partial"
+	d.Error = overlayPending
+	d.Records = Join(records, nil)
+	d.Fetched = time.Now().UTC().Format(time.RFC3339Nano)
+	return s.save(d, joinedRaw(eonetRaw, nil))
+}
+
+// finishOverlay waits for a GDACS response that outlasted its request, then
+// publishes the joined snapshot. On failure it reopens the gate so the next
+// request can try again once the stored partial snapshot has aged out.
+func (s *Service) finishOverlay(d Snapshot, records []Record, eonetRaw []byte, done <-chan overlayResult) {
+	defer s.background.Done()
+	g := <-done
+	s.gate.mu.Lock()
+	defer s.gate.mu.Unlock()
+	if g.err != nil {
+		s.gate.next = time.Now()
+		return
+	}
+	if d.State == "" {
+		d.State = "ready"
+	}
+	d.Records = Join(records, g.events)
+	d.Fetched = time.Now().UTC().Format(time.RFC3339Nano)
+	saved, err := s.save(d, joinedRaw(eonetRaw, g.raw))
+	if err != nil {
+		s.gate.next = time.Now()
+		return
+	}
+	s.gate.last = saved
+	s.gate.next = time.Now().Add(ttl)
+}
+
+// joinedRaw is the content a snapshot ID is derived from: both provider
+// bodies, with a null GDACS member when the overlay was not available.
+func joinedRaw(eonet, gdacs []byte) []byte {
 	raw, _ := json.Marshal(struct {
 		EONET json.RawMessage
 		GDACS json.RawMessage
-	}{eonetRaw, gdacsRaw})
-	return s.save(d, raw)
+	}{eonet, gdacs})
+	return raw
 }
 
 // Demo returns the frozen fixture snapshot. The fixtures are embedded and
@@ -259,11 +348,7 @@ func (s *Service) buildDemo() (Snapshot, error) {
 		{ID: "NASA EONET", URL: "https://eonet.gsfc.nasa.gov/api/v3/events?status=open&days=30&limit=1000"},
 		{ID: "GDACS", URL: "https://www.gdacs.org/gdacsapi/api/Events/geteventlist/SEARCH"},
 	}
-	raw, _ := json.Marshal(struct {
-		EONET json.RawMessage
-		GDACS json.RawMessage
-	}{eonetRaw, gdacsRaw})
-	return s.save(d, raw)
+	return s.save(d, joinedRaw(eonetRaw, gdacsRaw))
 }
 func (s *Service) Handler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")

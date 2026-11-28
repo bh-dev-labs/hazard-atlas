@@ -281,9 +281,34 @@ func Join(eonet []Record, gdacs []GDACSEvent) []Record {
 	return out
 }
 
+// gdacsSearchURL names the alert levels and event types explicitly. Left to
+// its defaults the search returns only Orange and Red events, so every Green
+// assessment silently failed to join (measured 2026-11-28: 0 of 30 EONET
+// flood links matched by default, 29 of 30 with the levels spelled out).
+// The event list is the GDACS types behind the categories this package
+// covers: cyclones, floods, volcanoes and droughts. Earthquakes and
+// wildfires belong to other packages, and asking for them makes an already
+// slow endpoint slower.
 func gdacsSearchURL(from, to string) string {
-	return "https://www.gdacs.org/gdacsapi/api/Events/geteventlist/SEARCH?fromdate=" + url.QueryEscape(from) + "&todate=" + url.QueryEscape(to)
+	return "https://www.gdacs.org/gdacsapi/api/Events/geteventlist/SEARCH?fromdate=" + url.QueryEscape(from) + "&todate=" + url.QueryEscape(to) + "&alertlevel=red;orange;green&eventlist=TC;FL;VO;DR"
 }
+
+// eonetCategories is Categories as the sorted, comma-separated list EONET's
+// category filter takes, so the request URL is stable between calls.
+var eonetCategories = func() string {
+	ids := make([]string, 0, len(Categories))
+	for id := range Categories {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
+}()
+
+// eonetEventsURL asks for open and closed events. Providers close floods and
+// storms within days, so status=open hid most of the trailing window
+// (measured 2026-11-28: 11 open events against 49 open or closed) along with
+// every GDACS-assessed flood. The category filter keeps wildfires, which
+// this package discards anyway, out of the response.
 func eonetEventsURL(days int) string {
-	return "https://eonet.gsfc.nasa.gov/api/v3/events?status=open&days=" + strconv.Itoa(days) + "&limit=1000"
+	return "https://eonet.gsfc.nasa.gov/api/v3/events?status=all&days=" + strconv.Itoa(days) + "&limit=1000&category=" + eonetCategories
 }
